@@ -24,16 +24,19 @@ import {
 import { updateBadge } from './badge';
 import { CountdownTicker } from './countdown';
 import { offscreenStatus, sendToOffscreen } from './offscreen';
-import { AudibleDebouncer, anyAudibleTab } from './tabs';
+import { TabAudioMonitor, anyAudibleTab, type TabMonitorState } from './tabs';
 
 const STATE_KEY = 'runtime';
+const TAB_MONITOR_KEY = 'tabMonitor';
 const ALARM_SLEEP = 'sleep-timer';
+const ALARM_TAB_RECHECK = 'tab-recheck';
 /** queryState() needs an idle threshold even though we only care about 'locked'. */
 const IDLE_THRESHOLD_SEC = 15 * 60;
 
 let state: RuntimeState;
 let settings: Settings;
-let debouncer: AudibleDebouncer;
+let monitor: TabAudioMonitor;
+let tabTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Every mutation goes through this queue so async handlers never interleave.
 let queue: Promise<unknown> = Promise.resolve();
@@ -162,22 +165,62 @@ async function reconcileBreaks() {
   if (state.nextBreakAt !== at) await apply({ type: 'nextBreak', at });
 }
 
+async function syncTabTimers(pendingAt: number | null) {
+  if (tabTimer) {
+    clearTimeout(tabTimer);
+    tabTimer = null;
+  }
+  if (pendingAt === null) {
+    await chrome.alarms.clear(ALARM_TAB_RECHECK);
+    return;
+  }
+  const delay = Math.max(0, pendingAt - Date.now());
+  tabTimer = setTimeout(() => {
+    tabTimer = null;
+    void ready.then(() => serial(() => reconcileTabs()));
+  }, delay);
+  // Short 1.5s timers finish well inside Chrome's SW idle window; longer resume holds need an alarm backup.
+  if (delay >= 4000) await chrome.alarms.create(ALARM_TAB_RECHECK, { when: pendingAt });
+  else await chrome.alarms.clear(ALARM_TAB_RECHECK);
+}
+
+async function reconcileTabs(removedTabId?: number, replacedAddedId?: number): Promise<void> {
+  if (replacedAddedId !== undefined && removedTabId !== undefined) {
+    monitor.replaceTab(removedTabId, replacedAddedId);
+  }
+  let tabs = await chrome.tabs.query({});
+  if (removedTabId !== undefined && replacedAddedId === undefined) {
+    tabs = tabs.filter((t) => t.id !== removedTabId);
+  }
+  const { changed, pendingAt } = monitor.observe(tabs, Date.now());
+  await chrome.storage.session.set({ [TAB_MONITOR_KEY]: monitor.state });
+  await syncTabTimers(pendingAt);
+  if (changed !== null) {
+    await apply({ type: 'tabAudible', audible: changed });
+  } else if (!monitor.value && !monitor.state.currentlyAudible && state.tabOverride) {
+    // An override set during the pause-debounce window must not outlive the episode that caused it.
+    await apply({ type: 'tabAudible', audible: false });
+  }
+}
+
 const ready: Promise<void> = (async () => {
   settings = await loadSettings();
-  const stored = (await chrome.storage.session.get(STATE_KEY))[STATE_KEY] as Partial<RuntimeState> | undefined;
+  const session = await chrome.storage.session.get([STATE_KEY, TAB_MONITOR_KEY]);
+  const stored = session[STATE_KEY] as Partial<RuntimeState> | undefined;
+  const storedMonitor = session[TAB_MONITOR_KEY] as TabMonitorState | undefined;
   // Spread over a fresh state so fields added in newer versions always exist.
   state = { ...initialState(await resolveSoundId(settings.soundId), settings.autoPause, settings.pauseOnLock), ...stored };
   state.autoPause = settings.autoPause;
   state.lockPause = settings.pauseOnLock;
   state.screenLocked = (await chrome.idle.queryState(IDLE_THRESHOLD_SEC)) === 'locked';
-  debouncer = new AudibleDebouncer(state.tabAudible, (audible) => {
-    void serial(() => apply({ type: 'tabAudible', audible }));
-  });
+  monitor = new TabAudioMonitor(
+    storedMonitor && storedMonitor.stable === state.tabAudible ? storedMonitor : state.tabAudible,
+  );
   // A countdown whose moment passed while the worker slept is stale; otherwise keep ticking.
   if (state.countdown && state.countdown.at <= Date.now()) state.countdown = null;
   await persist();
   // Reconcile anything that changed while the worker was asleep (or alarms lost on update).
-  debouncer.push(await anyAudibleTab());
+  await reconcileTabs();
   await reconcileBreaks();
   if (settings.breakEnabled) await ensureWarnAlarms();
   await reconcileSleepTimer();
@@ -380,19 +423,21 @@ chrome.commands.onCommand.addListener((command) => {
   }
 });
 
-const recheckTabs = () =>
-  void ready.then(async () => {
-    const audible = await anyAudibleTab();
-    debouncer.push(audible);
-    // An override set during the debounce window must not outlive the episode that caused it.
-    if (!audible && !debouncer.value && state.tabOverride) await serial(() => apply({ type: 'tabAudible', audible: false }));
-  });
+const recheckTabs = (removedTabId?: number, replacedAddedId?: number) =>
+  void ready.then(() => serial(() => reconcileTabs(removedTabId, replacedAddedId)));
 
 chrome.tabs.onUpdated.addListener((_id, info) => {
-  if (info.audible !== undefined || info.mutedInfo !== undefined) recheckTabs();
+  if (
+    info.audible !== undefined ||
+    info.mutedInfo !== undefined ||
+    info.discarded !== undefined ||
+    info.frozen !== undefined
+  ) {
+    recheckTabs();
+  }
 });
-chrome.tabs.onRemoved.addListener(recheckTabs);
-chrome.tabs.onReplaced.addListener(recheckTabs);
+chrome.tabs.onRemoved.addListener((tabId) => recheckTabs(tabId));
+chrome.tabs.onReplaced.addListener((addedId, removedId) => recheckTabs(removedId, addedId));
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   void ready.then(() =>
@@ -402,6 +447,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
       else if (alarm.name === ALARM_BREAK_WARN) await onBreakWarn('pause');
       else if (alarm.name === ALARM_BREAK_END_WARN) await onBreakWarn('resume');
       else if (alarm.name === ALARM_SLEEP) await apply({ type: 'sleepTimerFired' });
+      else if (alarm.name === ALARM_TAB_RECHECK) await reconcileTabs();
     }),
   );
 });
@@ -470,6 +516,7 @@ chrome.runtime.onStartup.addListener(() => {
       // Fresh browser session: never auto-play, restart the break clock, drop any sleep timer.
       await clearBreakEndAlarms();
       await chrome.alarms.clear(ALARM_SLEEP);
+      await chrome.alarms.clear(ALARM_TAB_RECHECK);
       if (state.sleepEndsAt) await apply({ type: 'sleepTimer', endsAt: null, minutes: null });
       if (state.breakActive) await apply({ type: 'breakEnd' });
       const at = settings.breakEnabled ? await scheduleNextBreak(settings.breakIntervalMin) : null;

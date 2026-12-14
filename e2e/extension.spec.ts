@@ -107,6 +107,51 @@ test('pressing play during an audible tab overrides auto-pause', async ({ ext })
   await tab.page.close();
 });
 
+test('auto-pause: ongoing meeting survives silence gaps and worker restart, then resumes promptly on close', async ({ ext }) => {
+  await ext.msg({ type: 'select', soundId: 'brown', play: true });
+  await ext.waitAudio(audible);
+
+  const page = await ext.ctx.newPage();
+  await page.goto('data:text/html,<title>meeting</title><h1>meeting</h1>');
+  await page.evaluate(async () => {
+    const ac = new AudioContext();
+    const osc = ac.createOscillator();
+    const g = ac.createGain();
+    g.gain.value = 0.2;
+    osc.connect(g).connect(ac.destination);
+    osc.start();
+    await ac.resume();
+    (window as unknown as { __setSpeaking: (on: boolean) => Promise<void> }).__setSpeaking = (on) =>
+      on ? ac.resume() : ac.suspend();
+  });
+  const setSpeaking = (on: boolean) =>
+    page.evaluate((v) => (window as unknown as { __setSpeaking: (b: boolean) => Promise<void> }).__setSpeaking(v), on);
+
+  // Burst 1: pauses FocusMask.
+  await ext.waitState((s) => s.tabAudible, 15_000);
+  await ext.waitAudio(silent);
+
+  // Brief pause in conversation (~3.5s), then speaker 2 talks -> classified as ongoing meeting.
+  await setSpeaking(false);
+  await new Promise((r) => setTimeout(r, 3500));
+  expect((await ext.state()).state.tabAudible).toBe(true);
+  await setSpeaking(true);
+  await new Promise((r) => setTimeout(r, 1500));
+
+  // Long silence (8s) across a service-worker restart must stay paused.
+  await setSpeaking(false);
+  await new Promise((r) => setTimeout(r, 4000));
+  await restartWorker(ext);
+  await new Promise((r) => setTimeout(r, 4000));
+  expect((await ext.state()).state.tabAudible).toBe(true);
+  expect(silent(await ext.audio())).toBe(true);
+
+  // Closing the meeting tab resumes promptly instead of waiting out the ongoing hold.
+  await page.close();
+  await ext.waitState((s) => !s.tabAudible, 8000);
+  await ext.waitAudio(audible);
+});
+
 test('break reminder: pauses for the break, notifies, resumes after; play ends break early', async ({ ext }) => {
   await ext.msg({ type: 'select', soundId: 'rain', play: true });
   await ext.waitAudio(audible);

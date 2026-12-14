@@ -368,7 +368,7 @@ function AutoPauseSection({ snap }: { snap: Snapshot }) {
       <div className="o-card o-setting">
         <div>
           <strong>Pause when another browser tab plays audio</strong>
-          <p>Resumes automatically once that tab has been quiet for a couple of seconds.</p>
+          <p>Resumes automatically once that tab is closed, muted, or stays quiet.</p>
         </div>
         <Toggle
           id="autopause-toggle"

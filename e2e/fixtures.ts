@@ -18,6 +18,8 @@ export async function launch(userDataDir: string): Promise<BrowserContext> {
       '--autoplay-policy=no-user-gesture-required',
       // Fake audio sink: keeps runs silent on the host while audible detection still works.
       '--disable-audio-output',
+      // Prevent OS Now Playing / media-key state on macOS from pausing headless test runs.
+      '--disable-features=HardwareMediaKeyHandling',
     ],
   });
 }
